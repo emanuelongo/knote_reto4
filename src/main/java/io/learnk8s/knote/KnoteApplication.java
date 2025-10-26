@@ -1,6 +1,7 @@
 package io.learnk8s.knote;
 
 
+import jakarta.annotation.PostConstruct;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -18,20 +19,31 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.mapping.Document;
 import org.springframework.data.mongodb.repository.MongoRepository;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.servlet.resource.PathResourceResolver;
 
 import java.io.File;
+import java.io.InputStream;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+
+import io.minio.GetObjectArgs;
+import io.minio.PutObjectArgs;
+import io.minio.MinioClient;
+import io.minio.MakeBucketArgs;
+import io.minio.BucketExistsArgs;
+import io.minio.UploadObjectArgs;
+import io.minio.Result;
+import io.minio.messages.Item;
+
+
 
 @SpringBootApplication
 public class KnoteApplication {
@@ -56,42 +68,101 @@ class Note {
     private String id;
     private String description;
 
+    public Note(Object o, String html) {
+    }
+
     @Override
     public String toString() {
         return description;
     }
 }
 
-@Configuration
-@EnableConfigurationProperties(KnoteProperties.class)
-class KnoteConfig implements WebMvcConfigurer {
-
-    @Autowired
-    private KnoteProperties properties;
-
-    @Override
-    public void addResourceHandlers(ResourceHandlerRegistry registry) {
-        registry
-                .addResourceHandler("/uploads/**")
-                .addResourceLocations("file:" + properties.getUploadDir())
-                .setCachePeriod(3600)
-                .resourceChain(true)
-                .addResolver(new PathResourceResolver());
-    }
-
-}
 
 @ConfigurationProperties(prefix = "knote")
 class KnoteProperties {
     @Value("${uploadDir:/tmp/uploads/}")
     private String uploadDir;
 
+    @Value("${minio.host:localhost}")
+    private String minioHost;
+
+    @Value("${minio.bucket:image-storage}")
+    private String minioBucket;
+
+    @Value("${minio.access.key:}")
+    private String minioAccessKey;
+
+    @Value("${minio.secret.key:}")
+    private String minioSecretKey;
+
+    @Value("${minio.useSSL:false}")
+    private boolean minioUseSSL;
+
+    @Value("${minio.reconnect.enabled:true}")
+    private boolean minioReconnectEnabled;
+
+    @Value("${minio.url}")
+    private String minioUrl;
+
+    @Value("${minio.access.name}")
+    private String accessKey;
+
+    @Value("${minio.access.secret}")
+    private String secretKey;
+
+    @Value("${minio.bucket.name}")
+    private String bucketName;
+
+
     public String getUploadDir() {
         return uploadDir;
     }
+
+    public String getMinioHost() {
+        return minioHost;
+    }
+
+    public String getMinioBucket() {
+        return minioBucket;
+    }
+
+    public String getMinioAccessKey() {
+        return minioAccessKey;
+    }
+
+    public String getMinioSecretKey() {
+        return minioSecretKey;
+    }
+
+    public boolean isMinioUseSSL() {
+        return minioUseSSL;
+    }
+
+    public boolean isMinioReconnectEnabled() {
+        return minioReconnectEnabled;
+    }
+    public String getMinioUrl() {
+        return minioUrl;
+    }
+
+    public String getAccessKey() {
+        return accessKey;
+    }
+
+    public String getSecretKey() {
+        return secretKey;
+    }
+
+    public String getBucketName() {
+        return bucketName;
+    }
+
+
 }
 
+
 @Controller
+@EnableConfigurationProperties(KnoteProperties.class)
 class KNoteController {
 
     @Autowired
@@ -102,12 +173,32 @@ class KNoteController {
     private Parser parser = Parser.builder().build();
     private HtmlRenderer renderer = HtmlRenderer.builder().build();
 
+    private MinioClient minioClient;
+
+    @PostConstruct
+    public void init() throws InterruptedException {
+        initMinio();
+    }
+
 
     @GetMapping("/")
     public String index(Model model) {
         getAllNotes(model);
         return "index";
     }
+
+    @GetMapping(value = "/img/{name}", produces = MediaType.IMAGE_PNG_VALUE)
+    public @ResponseBody byte[] getImageByName(@PathVariable String name) throws Exception {
+        InputStream imageStream = minioClient.getObject(
+                GetObjectArgs.builder()
+                        .bucket(properties.getMinioBucket())
+                        .object(name)
+                        .build()
+        );
+
+        return imageStream.readAllBytes();
+    }
+
 
     @PostMapping("/note")
     public String saveNotes(@RequestParam("image") MultipartFile file,
@@ -140,15 +231,18 @@ class KNoteController {
     }
 
     private void uploadImage(MultipartFile file, String description, Model model) throws Exception {
-        File uploadsDir = new File(properties.getUploadDir());
-        if (!uploadsDir.exists()) {
-            uploadsDir.mkdir();
-        }
-        String fileId = UUID.randomUUID().toString() + "." +
-                file.getOriginalFilename().split("\\.")[1];
-        file.transferTo(new File(properties.getUploadDir() + fileId));
+        String fileId = UUID.randomUUID().toString() + "." + file.getOriginalFilename().split("\\.")[1];
+        minioClient.putObject(
+                PutObjectArgs.builder()
+                        .bucket(properties.getMinioBucket())
+                        .object(fileId)
+                        .stream(file.getInputStream(), file.getSize(), -1)
+                        .contentType(file.getContentType())
+                        .build()
+        );
         model.addAttribute("description",
-                description + " ![](/uploads/" + fileId + ")");
+                description + " ![](/img/" + fileId + ")");
+
     }
 
     private void saveNote(String description, Model model) {
@@ -161,5 +255,40 @@ class KNoteController {
             model.addAttribute("description", "");
         }
     }
+    private void initMinio() throws InterruptedException {
+        boolean success = false;
+        while (!success) {
+            try {
+                // Usa las propiedades desde el objeto properties
+                MinioClient minioClient = MinioClient.builder()
+                        .endpoint(properties.getMinioUrl())
+                        .credentials(properties.getAccessKey(), properties.getSecretKey())
+                        .build();
+
+                // Verificar si el bucket existe
+                boolean isExist = minioClient.bucketExists(
+                        BucketExistsArgs.builder().bucket(properties.getMinioBucket()).build()
+                );
+
+                if (isExist) {
+                    System.out.println("> Bucket already exists.");
+                } else {
+                    minioClient.makeBucket(MakeBucketArgs.builder().bucket(properties.getMinioBucket()).build());
+                }
+
+                success = true;
+            } catch (Exception e) {
+                e.printStackTrace();
+                System.out.println("> Minio Reconnect: " + properties.isMinioReconnectEnabled());
+                if (properties.isMinioReconnectEnabled()) {
+                    Thread.sleep(5000);
+                } else {
+                    success = true;
+                }
+            }
+        }
+        System.out.println("> Minio initialized!");
+    }
+
 
 }
